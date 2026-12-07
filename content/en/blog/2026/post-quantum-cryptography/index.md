@@ -4,7 +4,7 @@ subtitle: "Hybrid key exchange for gateways today, and mesh-wide enforcement wit
 description: How to configure post-quantum key exchange on Istio gateways and across the entire mesh, and what the current implementation does and does not protect.
 publishdate: 2026-12-11
 attribution: "Jacek Ewertowski (Red Hat)"
-keywords: [security,post-quantum,pqc,tls,mtls,gateway,compliance,ambient]
+keywords: [security,post-quantum,pqc,tls,mtls,compliance]
 ---
 
 On December 2, 2026, the Office of the National Cyber Director, the NSA and CISA published a [joint statement on recent advances in cryptographic and cybersecurity capabilities](https://www.cisa.gov/news-events/news/joint-statement-recent-advances-cryptographic-and-cybersecurity-capabilities), prompted by frontier AI companies disclosing mathematical results that "impact the security of some cryptography currently in use". Alongside it, the NSA issued an advisory, *Immediate Actions to Push Toward Post-Quantum*, urging operators to accelerate their migration. The same day, nine of the largest technology companies — Amazon, Anthropic, Apple, Cloudflare, Google, Meta, Microsoft, OpenAI, and Oracle — [backed that guidance](https://www.anthropic.com/news/joint-statement-post-quantum-cryptography) in a statement of their own:
@@ -13,7 +13,7 @@ On December 2, 2026, the Office of the National Cyber Director, the NSA and CISA
 We strongly support the guidance issued by the U.S. government urging organizations to move to the algorithms in the National Institute of Standards and Technology (NIST) Post-Quantum Cryptography (PQC) standards and to accelerate the migration as soon as possible. We are working to support organizations and governments in implementing this change across the internet.
 {{< /quote >}}
 
-Those two sentences are the whole statement, and they name no algorithms. The NSA advisory behind them is far more specific, and its second recommended action lands squarely on the subject of this post: upgrade servers to TLS 1.3 with approved post-quantum or hybrid key-exchange profiles, as defined in [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html). That RFC, *Post-Quantum Traditional (PQ/T) Hybrid Key Agreement Mechanisms for TLS 1.3*, specifies exactly three hybrid groups, and marks precisely one of them as recommended: `X25519MLKEM768`. That is the algorithm this post is about, and it is the one Istio implements.
+Those two sentences are the whole statement, and they name no algorithms. The NSA advisory behind them is far more specific, and its second recommended action lands squarely on the subject of this post: upgrade servers to TLS 1.3 with approved post-quantum or hybrid key-exchange profiles, as defined in [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html). That RFC, *Post-Quantum Traditional (PQ/T) Hybrid Key Agreement Mechanisms for TLS 1.3*, specifies exactly three hybrid groups, and marks precisely one of them as recommended: `X25519MLKEM768`. That is the algorithm this post is about, and it is the one Istio supports.
 
 None of this is new as policy. [NIST IR 8547](https://www.nist.gov/news-events/news/2026/10/nist-report-provides-guidelines-transition-post-quantum-cryptography) set out the transition in October 2026, and Executive Order 14412 already required United States federal high-value systems to migrate key establishment by 2030 and signatures by 2031. What changed in December was the urgency. The older motivation still does most of the work, though, and it is usually called *harvest now, decrypt later*: an adversary who records your TLS sessions today can decrypt them years from now, once a cryptographically relevant quantum computer exists. Any traffic whose confidentiality must outlive the next decade is already exposed, which is why key establishment, and not signatures, is the part of the migration with a deadline attached.
 
@@ -43,29 +43,9 @@ If you operate National Security Systems, hybrid is not what applies to you. CNS
 
 What Istio does *not* do yet is post-quantum authentication. Istio's CA issues ECDSA workload certificates, and there is no option today to issue ML-DSA certificates. That is consistent with how the rest of the ecosystem is sequencing the migration, but it means "Istio with PQC enabled" should be read as "quantum-resistant key establishment", not "fully post-quantum".
 
-## You may already have some of this
-
-Before configuring anything, it is worth knowing what your mesh already does. Istio 1.32 ships Envoy 1.40, and Envoy 1.40 added `X25519MLKEM768` to its *default* ECDH curve list for non-FIPS builds. The practical effect is that an Istio 1.32 ingress gateway with no post-quantum configuration whatsoever already negotiates the hybrid group with any client that offers it:
-
-{{< text bash >}}
-$ openssl s_client -connect "$INGRESS_HOST:443" -servername httpbin.example.com \
-    -CAfile certs/example.com.crt -groups X25519MLKEM768 -tls1_3 </dev/null 2>/dev/null \
-    | grep -E "Protocol:|group:"
-Negotiated TLS1.3 group: X25519MLKEM768
-Protocol: TLSv1.3
-{{< /text >}}
-
-Classical clients offering `X25519` or `P-256` keep working against that same unconfigured gateway, because the default is a list, not a single value.
-
-This reframes what the rest of this post is for. On a recent Istio you are usually not *enabling* post-quantum key exchange at the edge; opportunistic hybrid is already happening. What configuration buys you is the ability to **require** it, so that a classical-only client is refused rather than quietly downgraded, and the ability to extend it to the mesh-internal paths that Envoy's defaults do not govern on their own.
-
-{{< tip >}}
-This also means your first action should be a measurement, not a change. Point a post-quantum client at your gateway and see what it negotiates today.
-{{< /tip >}}
-
 ## Getting a post-quantum client
 
-To test any of this, including the default behaviour described above, you need a client that offers `X25519MLKEM768` in its ClientHello. This used to require a special build. It no longer does.
+Everything below depends on having a client that offers `X25519MLKEM768` in its ClientHello. This used to require a special build. It no longer does.
 
 OpenSSL added native ML-KEM support in 3.5.0, released in April 2025, and any `curl` linked against it can negotiate the hybrid group. Check what you have:
 
@@ -92,6 +72,125 @@ $ podman run --rm -it -v ./certs/example.com.crt:/etc/certs/example.com.crt:z \
 {{< /text >}}
 
 Browsers need no special treatment at all. Chrome has sent `X25519MLKEM768` by default since version 131 and Firefox since 132, so real user traffic to your gateway is very likely already hybrid.
+
+## You may already have some of this
+
+Before configuring anything, it is worth knowing what your mesh already does. Istio 1.32 ships Envoy 1.40, and Envoy 1.40 added `X25519MLKEM768` to its *default* ECDH curve list for non-FIPS builds. The practical effect is that a gateway with no post-quantum configuration whatsoever already negotiates the hybrid group with any client that offers it.
+
+You can confirm that on any cluster in a few minutes. First install Istio:
+
+{{< text bash >}}
+$ istioctl install --set profile=demo -y
+✔ Istio core installed
+✔ Istiod installed
+✔ Egress gateways installed
+✔ Ingress gateways installed
+✔ Installation complete
+{{< /text >}}
+
+The Kubernetes Gateway API CRDs are not present on most clusters, so install them if they are missing:
+
+{{< text bash >}}
+$ kubectl get crd gateways.gateway.networking.k8s.io &> /dev/null || \
+  { kubectl kustomize "github.com/kubernetes-sigs/gateway-api/config/crd?ref={{< k8s_gateway_api_version >}}" | kubectl apply -f -; }
+{{< /text >}}
+
+Deploy the `httpbin` sample as a backend:
+
+{{< text bash >}}
+$ kubectl apply -f @samples/httpbin/httpbin.yaml@
+serviceaccount/httpbin created
+service/httpbin created
+deployment.apps/httpbin created
+{{< /text >}}
+
+A TLS listener needs a certificate, so generate a self-signed one and load it into a secret:
+
+{{< text bash >}}
+$ openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
+    -subj '/CN=httpbin.example.com' -addext 'subjectAltName=DNS:httpbin.example.com' \
+    -keyout tls.key -out tls.crt
+$ kubectl create -n istio-system secret tls httpbin-credential --key=tls.key --cert=tls.crt
+secret/httpbin-credential created
+{{< /text >}}
+
+Now the gateway itself. Note that there is nothing post-quantum in this configuration; it is an ordinary TLS-terminating gateway:
+
+{{< text bash >}}
+$ kubectl apply -f - <<EOF
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: pqc
+  namespace: istio-system
+spec:
+  gatewayClassName: istio
+  listeners:
+  - name: https
+    port: 443
+    protocol: HTTPS
+    tls:
+      mode: Terminate
+      certificateRefs:
+      - name: httpbin-credential
+    allowedRoutes:
+      namespaces:
+        from: All
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: httpbin
+  namespace: default
+spec:
+  parentRefs:
+  - name: pqc
+    namespace: istio-system
+  hostnames:
+  - httpbin.example.com
+  rules:
+  - backendRefs:
+    - name: httpbin
+      port: 8000
+EOF
+gateway.gateway.networking.k8s.io/pqc created
+httproute.gateway.networking.k8s.io/httpbin created
+{{< /text >}}
+
+Wait for the gateway deployment, then forward a local port to it. Port forwarding keeps this reproducible on clusters with no load balancer, such as kind:
+
+{{< text bash >}}
+$ kubectl -n istio-system rollout status deploy/pqc-istio
+$ kubectl -n istio-system port-forward svc/pqc-istio 8443:443 &
+{{< /text >}}
+
+Now send a request with the post-quantum client from the previous section:
+
+{{< text bash >}}
+$ curl -sS -o /dev/null -w "HTTP %{http_code}\n" \
+    --resolve httpbin.example.com:8443:127.0.0.1 --cacert tls.crt \
+    --curves X25519MLKEM768 https://httpbin.example.com:8443/get
+HTTP 200
+{{< /text >}}
+
+`openssl s_client` shows what was actually negotiated:
+
+{{< text bash >}}
+$ openssl s_client -connect 127.0.0.1:8443 -servername httpbin.example.com \
+    -CAfile tls.crt -groups X25519MLKEM768 -tls1_3 </dev/null 2>/dev/null \
+    | grep -E "Protocol:|group:|Verify return"
+Negotiated TLS1.3 group: X25519MLKEM768
+Protocol: TLSv1.3
+Verify return code: 0 (ok)
+{{< /text >}}
+
+Classical clients keep working against that same gateway, because the default is a list rather than a single value. Repeating the test with `-groups X25519` or `-groups P-256` also succeeds.
+
+This reframes what the rest of this post is for. On a recent Istio you are usually not *enabling* post-quantum key exchange at the edge; opportunistic hybrid is already happening. What configuration buys you is the ability to **require** it, so that a classical-only client is refused rather than quietly downgraded, and the ability to extend it to the mesh-internal paths that Envoy's defaults do not govern on their own.
+
+{{< tip >}}
+This also means your first action should be a measurement, not a change. Point a post-quantum client at your existing gateways and see what they negotiate today.
+{{< /tip >}}
 
 ## Enforcing PQC with `COMPLIANCE_POLICY`
 
